@@ -1,44 +1,108 @@
-/**
- * Token bucket rate limiter for API calls.
- */
-export class RateLimiter {
-  private tokens: number;
-  private maxTokens: number;
-  private refillRate: number;
-  private lastRefill: number;
+import { EventEmitter } from 'events';
 
-  constructor(maxTokens: number, refillPerSecond: number) {
-    this.tokens = maxTokens;
-    this.maxTokens = maxTokens;
-    this.refillRate = refillPerSecond;
-    this.lastRefill = Date.now();
+interface RateLimiterConfig {
+  maxRequests: number;
+  windowMs: number;
+  keyGenerator?: (context: any) => string;
+}
+
+interface TokenBucket {
+  tokens: number;
+  lastRefillTime: number;
+}
+
+export class RateLimiter extends EventEmitter {
+  private buckets: Map<string, TokenBucket> = new Map();
+  private readonly maxRequests: number;
+  private readonly windowMs: number;
+  private readonly keyGenerator: (context: any) => string;
+  private cleanupInterval: NodeJS.Timeout | null = null;
+
+  constructor(config: RateLimiterConfig) {
+    super();
+    
+    if (!Number.isInteger(config.maxRequests) || config.maxRequests <= 0) {
+      throw new Error('maxRequests must be a positive integer');
+    }
+    if (!Number.isInteger(config.windowMs) || config.windowMs <= 0) {
+      throw new Error('windowMs must be a positive integer');
+    }
+
+    this.maxRequests = config.maxRequests;
+    this.windowMs = config.windowMs;
+    this.keyGenerator = config.keyGenerator || (() => 'default');
+
+    this.startCleanupInterval();
   }
 
-  private refill() {
+  private startCleanupInterval(): void {
+    this.cleanupInterval = setInterval(() => {
+      this.cleanup();
+    }, this.windowMs);
+    this.cleanupInterval.unref();
+  }
+
+  private cleanup(): void {
     const now = Date.now();
-    const elapsed = (now - this.lastRefill) / 1000;
-    this.tokens = this.tokens + elapsed * this.refillRate;
-    this.lastRefill = now;
+    const keysToDelete: string[] = [];
+
+    for (const [key, bucket] of this.buckets.entries()) {
+      if (now - bucket.lastRefillTime > this.windowMs * 2) {
+        keysToDelete.push(key);
+      }
+    }
+
+    keysToDelete.forEach(key => this.buckets.delete(key));
   }
 
-  async acquire(count: number = 1): Promise<boolean> {
-    this.refill();
+  isAllowed(context: any): boolean {
+    const key = this.keyGenerator(context);
+    const now = Date.now();
+    let bucket = this.buckets.get(key);
 
-    if (this.tokens >= count) {
-      this.tokens -= count;
+    if (!bucket) {
+      bucket = {
+        tokens: this.maxRequests,
+        lastRefillTime: now,
+      };
+      this.buckets.set(key, bucket);
+    }
+
+    // Refill tokens based on elapsed time
+    const timePassed = now - bucket.lastRefillTime;
+    const tokensToAdd = (timePassed / this.windowMs) * this.maxRequests;
+    bucket.tokens = Math.min(this.maxRequests, bucket.tokens + tokensToAdd);
+    bucket.lastRefillTime = now;
+
+    if (bucket.tokens >= 1) {
+      bucket.tokens -= 1;
       return true;
     }
 
-    // Wait until we have enough tokens
-    const deficit = count - this.tokens;
-    const waitMs = (deficit / this.refillRate) * 1000;
-    await new Promise(r => setTimeout(r, waitMs));
-    this.tokens = 0;
-    return true;
+    return false;
   }
 
-  get available(): number {
-    this.refill();
-    return this.tokens;
+  getRemainingRequests(context: any): number {
+    const key = this.keyGenerator(context);
+    const bucket = this.buckets.get(key);
+    return bucket ? Math.floor(bucket.tokens) : this.maxRequests;
+  }
+
+  reset(context?: any): void {
+    if (context) {
+      const key = this.keyGenerator(context);
+      this.buckets.delete(key);
+    } else {
+      this.buckets.clear();
+    }
+  }
+
+  destroy(): void {
+    if (this.cleanupInterval) {
+      clearInterval(this.cleanupInterval);
+      this.cleanupInterval = null;
+    }
+    this.buckets.clear();
+    this.removeAllListeners();
   }
 }
